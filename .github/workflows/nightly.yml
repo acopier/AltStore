@@ -1,0 +1,153 @@
+name: Build macOS app
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Keep main builds alive once they may be publishing a release. PR builds can
+  # still cancel older runs for the same branch.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-macos:
+    name: Build AltServer for macOS
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Set up Ruby
+        uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Install CocoaPods dependencies
+        run: |
+          gem install cocoapods --no-document
+          pod install --deployment
+
+      - name: Resolve Swift package dependencies
+        run: >
+          xcodebuild -resolvePackageDependencies
+          -workspace AltStore.xcworkspace
+          -scheme AltServer
+
+      - name: Build AltServer
+        run: >
+          xcodebuild
+          -workspace AltStore.xcworkspace
+          -scheme AltServer
+          -configuration Release
+          -destination 'generic/platform=macOS'
+          -derivedDataPath "$RUNNER_TEMP/AltStoreDerivedData"
+          CODE_SIGNING_ALLOWED=NO
+          build
+
+      - name: Package app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          app="$RUNNER_TEMP/AltStoreDerivedData/Build/Products/Release/AltServer.app"
+          if [ ! -d "$app" ]; then
+            echo "::error::AltServer.app was not produced by xcodebuild."
+            find "$RUNNER_TEMP/AltStoreDerivedData/Build/Products" -maxdepth 4 -print
+            exit 1
+          fi
+
+          plutil -lint "$app/Contents/Info.plist"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \
+            "$app/Contents/Info.plist")
+          test -x "$app/Contents/MacOS/$executable"
+          echo "AltServer executable architectures: $(lipo -archs "$app/Contents/MacOS/$executable")"
+
+          mkdir -p artifacts
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$app" "artifacts/AltServer-macos.zip"
+          shasum -a 256 artifacts/AltServer-macos.zip > artifacts/SHA256SUMS.txt
+
+      - name: Upload macOS app bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: AltServer-macos
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 14
+
+  nightly-release:
+    name: Update nightly pre-release
+    needs: build-macos
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    # Serialize rolling-tag changes and don't cancel an upload midway through.
+    concurrency:
+      group: nightly-release
+      cancel-in-progress: false
+    env:
+      NIGHTLY_TAG: nightly
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download macOS app bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: AltServer-macos
+          path: artifacts
+
+      - name: Prepare release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          built_at=$(date -u '+%Y-%m-%d %H:%M UTC')
+          cat > release-notes.md <<NOTES
+          Automated build of the latest \`main\`. This rolling pre-release is
+          replaced by each successful main build and nightly scheduled build;
+          it is not a stable version.
+
+          - Commit: [\`${GITHUB_SHA::7}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
+          - Built: ${built_at} ([workflow run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}))
+
+          | File | Platform |
+          | --- | --- |
+          | \`AltServer-macos.zip\` | macOS (runner default architecture) |
+          | \`SHA256SUMS.txt\` | SHA-256 checksum |
+
+          This CI build is unsigned and not notarized. macOS may block it on
+          first launch. Only run builds you trust.
+          NOTES
+
+      # Move the rolling tag before updating the release, so its source archive
+      # points at the same commit as the uploaded app.
+      - name: Move the nightly tag to this commit
+        shell: bash
+        run: git push --force origin "${GITHUB_SHA}:refs/tags/${NIGHTLY_TAG}"
+
+      - name: Create or update nightly pre-release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: ${{ env.NIGHTLY_TAG }}
+          name: AltServer Nightly
+          body_path: release-notes.md
+          prerelease: true
+          draft: false
+          make_latest: false
+          overwrite_files: true
+          files: artifacts/*
+          fail_on_unmatched_files: true
