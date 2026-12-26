@@ -2,7 +2,9 @@ name: Build macOS app
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+      - fix/replace-refused-anisette-identity
   pull_request:
   schedule:
     - cron: "0 7 * * *"
@@ -89,7 +91,10 @@ jobs:
   nightly-release:
     name: Update nightly pre-release
     needs: build-macos
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/fix/replace-refused-anisette-identity')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -117,8 +122,9 @@ jobs:
 
           built_at=$(date -u '+%Y-%m-%d %H:%M UTC')
           cat > release-notes.md <<NOTES
-          Automated build of the latest \`main\`. This rolling pre-release is
-          replaced by each successful main build and nightly scheduled build;
+          Automated build of the latest \`${GITHUB_REF_NAME}\`. This rolling
+          pre-release is replaced by each successful build from a supported
+          branch and nightly scheduled build;
           it is not a stable version.
 
           - Commit: [\`${GITHUB_SHA::7}\`](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA})
