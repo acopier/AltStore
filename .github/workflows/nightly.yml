@@ -37,7 +37,7 @@ jobs:
 
       - name: Install CocoaPods dependencies
         run: |
-          gem install cocoapods --no-document
+          gem install cocoapods --version 1.16.2 --no-document
           pod install --deployment
 
       - name: Resolve Swift package dependencies
